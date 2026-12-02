@@ -19,6 +19,12 @@ public sealed class AdaptiveProfitPolicy : ISystemPolicy
     private TimeSpan workerScaleDownSince;
     private bool workerScaleDownPending;
 
+    // Capacity controller state: sustained pressure is required before scaling out.
+    private TimeSpan apiScaleUpSince;
+    private bool apiScaleUpPending;
+    private TimeSpan apiScaleDownSince;
+    private bool apiScaleDownPending;
+
     public IRequestPolicy RpcPolicy => rpcPolicy;
 
     // No artificial processing deadline: hidden customer patience is not observable,
@@ -252,44 +258,35 @@ public sealed class AdaptiveProfitPolicy : ISystemPolicy
     public CapacityPlan ReviewCapacity(CapacityContext context, Random random)
     {
         var settings = context.Settings;
-        var activeWorkers = context.Instances
-            .Where(i => i.Role == InstanceRole.Worker &&
-                        i.State != InstanceState.Stopped)
+
+        var allocated = context.Instances
+            .Where(i => i.State != InstanceState.Stopped)
             .ToArray();
 
-        int busyAssignments = activeWorkers.Sum(w => Math.Max(0, w.AssignedJobs));
-        int queued = context.QueuedJobs.Count;
+        var activeWorkers = allocated
+            .Where(i => i.Role == InstanceRole.Worker)
+            .ToArray();
 
-        // One additional worker for each queued job, bounded by the role maximum.
-        int workerTarget = Math.Clamp(
-            Math.Max(2, busyAssignments + queued),
+        var activeApis = allocated
+            .Where(i => i.Role == InstanceRole.Api)
+            .ToArray();
+
+        // Worker demand follows running and queued jobs; retain two workers
+        // for fault tolerance while avoiding unnecessary idle capacity.
+        int busyAssignments = activeWorkers.Sum(w => Math.Max(0, w.AssignedJobs));
+        int queuedJobs = context.QueuedJobs.Count;
+
+        int workerDemand = Math.Clamp(
+            Math.Max(2, busyAssignments + queuedJobs),
             2,
             settings.MaximumWorkers);
 
-        int apiTarget = Math.Min(2, settings.MaximumApis);
-
-        // Scale API only when its slots are genuinely saturated. API instances
-        // compete with workers for the same compute-unit budget.
-        var readyApis = context.Instances
-            .Where(i => i.Role == InstanceRole.Api &&
-                        i.State == InstanceState.Ready &&
-                        i.Mode == EndpointMode.AllowTraffic)
-            .ToArray();
-
-        int apiSlots = readyApis.Sum(a => Math.Max(0, a.Slots));
-        int apiOutstanding = readyApis.Sum(a => Math.Max(0, a.OutstandingCalls));
-        bool apiSaturated = apiSlots > 0 &&
-                            apiOutstanding >= Math.Max(1, (int)Math.Ceiling(apiSlots * 0.8)) &&
-                            context.PendingCalls > apiSlots;
-
-        if (apiSaturated && settings.MaximumApis >= 3 && workerTarget <= 4)
-            apiTarget = 3;
-
-        // If demand has subsided, scale down gradually rather than reacting to
-        // a single empty queue. Keep at least two workers for fault tolerance.
         int currentlyAllocatedWorkers = activeWorkers.Count(i =>
             i.State is InstanceState.Ready or InstanceState.Starting);
 
+        int workerTarget = workerDemand;
+
+        // Hysteresis for worker scale-in.
         if (workerTarget < currentlyAllocatedWorkers)
         {
             if (!workerScaleDownPending)
@@ -308,19 +305,120 @@ public sealed class AdaptiveProfitPolicy : ISystemPolicy
             workerScaleDownPending = false;
         }
 
-        // A 3-API plan consumes one extra compute unit. Preserve worker capacity
-        // whenever queued work indicates a need for the fifth worker.
-        if (apiTarget * settings.Api.ComputeUnits +
-            workerTarget * settings.Worker.ComputeUnits > settings.ComputeUnitLimit)
+        // Measure API pressure only against ready endpoints that currently
+        // accept traffic. PendingCalls includes API-bound logical RPCs.
+        var readyApis = activeApis
+            .Where(a => a.State == InstanceState.Ready &&
+                        a.Mode == EndpointMode.AllowTraffic)
+            .ToArray();
+
+        int readyApiSlots = readyApis.Sum(a => Math.Max(0, a.Slots));
+        int apiOutstanding = readyApis.Sum(a => Math.Max(0, a.OutstandingCalls));
+
+        double apiUtilization = readyApiSlots == 0
+            ? 0.0
+            : (double)apiOutstanding / readyApiSlots;
+
+        bool apiUnderPressure =
+            readyApiSlots > 0 &&
+            context.PendingCalls > readyApiSlots &&
+            apiUtilization >= 0.75;
+
+        bool apiClearlyUnderutilized =
+            context.PendingCalls <= Math.Max(1, readyApiSlots / 3) &&
+            apiUtilization <= 0.30;
+
+        int currentApiCount = activeApis.Count(i =>
+            i.State is InstanceState.Ready or InstanceState.Starting);
+
+        // Scale out one API per review after sustained saturation. Repeated
+        // reviews can grow the fleet progressively up to MaximumApis (6).
+        if (apiUnderPressure && currentApiCount < settings.MaximumApis)
         {
-            apiTarget = Math.Min(2, settings.MaximumApis);
+            if (!apiScaleUpPending)
+            {
+                apiScaleUpPending = true;
+                apiScaleUpSince = context.Now;
+            }
+        }
+        else
+        {
+            apiScaleUpPending = false;
         }
 
-        // Respect both compute-unit and per-role limits even for non-public settings.
-        while (apiTarget * settings.Api.ComputeUnits +
-               workerTarget * settings.Worker.ComputeUnits > settings.ComputeUnitLimit &&
-               workerTarget > 2)
-            workerTarget--;
+        bool sustainedApiPressure =
+            apiScaleUpPending &&
+            context.Now - apiScaleUpSince >= TimeSpan.FromSeconds(1);
+
+        // Scale in more slowly than scale out to prevent oscillation.
+        if (apiClearlyUnderutilized && currentApiCount > 2)
+        {
+            if (!apiScaleDownPending)
+            {
+                apiScaleDownPending = true;
+                apiScaleDownSince = context.Now;
+            }
+        }
+        else
+        {
+            apiScaleDownPending = false;
+        }
+
+        int apiTarget = Math.Clamp(
+            Math.Max(2, currentApiCount),
+            2,
+            settings.MaximumApis);
+
+        if (sustainedApiPressure)
+        {
+            apiTarget = Math.Min(settings.MaximumApis, currentApiCount + 1);
+            apiScaleUpPending = false;
+        }
+        else if (apiScaleDownPending &&
+                 context.Now - apiScaleDownSince >= TimeSpan.FromSeconds(12))
+        {
+            apiTarget = Math.Max(2, currentApiCount - 1);
+            apiScaleDownPending = false;
+        }
+
+        // Share the CU budget dynamically. In the public scenario each API
+        // costs 1 CU and each Worker costs 2 CU. Worker demand is preserved
+        // first; remaining CU determine the API ceiling.
+        int workerCu = Math.Max(1, settings.Worker.ComputeUnits);
+        int apiCu = Math.Max(1, settings.Api.ComputeUnits);
+
+        int maxWorkersWithinBudget = settings.ComputeUnitLimit / workerCu;
+        workerTarget = Math.Min(workerTarget, maxWorkersWithinBudget);
+
+        int apiBudget = Math.Max(
+            0,
+            (settings.ComputeUnitLimit - workerTarget * workerCu) / apiCu);
+
+        apiTarget = Math.Min(apiTarget, Math.Min(settings.MaximumApis, apiBudget));
+
+        // Preserve the public scenario's baseline of at least two of each role
+        // whenever the configured compute budget allows it.
+        int minWorkers = Math.Min(2, settings.MaximumWorkers);
+        int minApis = Math.Min(2, settings.MaximumApis);
+
+        while (workerTarget < minWorkers &&
+               (workerTarget + 1) * workerCu + apiTarget * apiCu <= settings.ComputeUnitLimit)
+            workerTarget++;
+
+        while (apiTarget < minApis &&
+               workerTarget * workerCu + (apiTarget + 1) * apiCu <= settings.ComputeUnitLimit)
+            apiTarget++;
+
+        // Final guard against invalid capacity plans.
+        while (apiTarget * apiCu + workerTarget * workerCu > settings.ComputeUnitLimit)
+        {
+            if (workerTarget > minWorkers)
+                workerTarget--;
+            else if (apiTarget > minApis)
+                apiTarget--;
+            else
+                break;
+        }
 
         apiTarget = Math.Clamp(apiTarget, 0, settings.MaximumApis);
         workerTarget = Math.Clamp(workerTarget, 0, settings.MaximumWorkers);
@@ -372,23 +470,19 @@ public sealed class AdaptiveProfitPolicy : ISystemPolicy
         }
     }
 
-
     private sealed class AdaptiveRpcPolicy : IRequestPolicy
     {
-        // Адаптивный тайм-аут
         private const double BaseTimeoutMs = 150.0;
         private const double MinTimeoutMs = 120.0;
         private const double MaxTimeoutMs = 600.0;
-        private const double Alpha = 0.15;
-
-        // Lucas Backoff
         private const double BaseDelayMs = 80.0;
         private const double MaxDelayMs = 2000.0;
         private const int MaxRetries = 6;
+        private const double Alpha = 0.15;
+        private const double Beta = 0.30;
+        private const double JitterAmplitude = 0.20;
 
-        // Jitter
-        private const double JitterMin = 0.8;
-        private const double JitterMax = 1.2;
+        private readonly object sync = new();
 
         private double timeoutRate;
         private double currentTimeoutMs = BaseTimeoutMs;
@@ -396,22 +490,35 @@ public sealed class AdaptiveProfitPolicy : ISystemPolicy
 
         public TimeSpan GetTimeout(RequestContext context, Random random)
         {
-            // Увеличиваем тайм-аут на повторных попытках
-            double attemptFactor = context.Attempt <= 1 ? 1.0 : 1.15;
-
-            return TimeSpan.FromMilliseconds(
-                currentTimeoutMs * attemptFactor
-            );
+            lock (sync)
+                return TimeSpan.FromMilliseconds(currentTimeoutMs);
         }
 
-        public RetryDecision OnResult(
-            RequestObservation observation,
-            Random random)
+        public RetryDecision OnResult(RequestObservation observation, Random random)
         {
-            // Обновление EWMA по частоте тайм-аутов
-            double sample = observation.Outcome == RequestOutcome.Timeout
-                ? 1.0
-                : 0.0;
+            lock (sync)
+            {
+                bool timedOut = observation.Outcome == RequestOutcome.Timeout;
+                UpdateTimeout(timedOut);
+
+                if (!timedOut || observation.Attempt > MaxRetries)
+                    return RetryDecision.NoRetry();
+
+                long lucas = GetLucas(observation.Attempt);
+                double jitter = 1.0 - JitterAmplitude
+                    + random.NextDouble() * 2.0 * JitterAmplitude;
+
+                double delayMs = Math.Min(
+                    MaxDelayMs,
+                    BaseDelayMs * lucas * jitter);
+
+                return RetryDecision.RetryAfter(TimeSpan.FromMilliseconds(delayMs));
+            }
+        }
+
+        private void UpdateTimeout(bool timedOut)
+        {
+            double sample = timedOut ? 1.0 : 0.0;
 
             if (!initialized)
             {
@@ -420,71 +527,29 @@ public sealed class AdaptiveProfitPolicy : ISystemPolicy
             }
             else
             {
-                timeoutRate =
-                    Alpha * sample +
-                    (1.0 - Alpha) * timeoutRate;
+                timeoutRate = Alpha * sample + (1.0 - Alpha) * timeoutRate;
             }
 
-            // Расчёт целевого тайм-аута
-            double targetTimeoutMs =
-                BaseTimeoutMs * (1.0 + 2.0 * timeoutRate);
+            double targetTimeout = BaseTimeoutMs * (1.0 + 2.0 * timeoutRate);
+            targetTimeout = Math.Clamp(targetTimeout, MinTimeoutMs, MaxTimeoutMs);
 
-            targetTimeoutMs = Math.Clamp(
-                targetTimeoutMs,
-                MinTimeoutMs,
-                MaxTimeoutMs
-            );
-
-            // Сглаживание изменения тайм-аута
-            currentTimeoutMs =
-                0.7 * currentTimeoutMs +
-                0.3 * targetTimeoutMs;
-
-            // Повторяем только временные ошибки
-            if (observation.Attempt >= MaxRetries + 1)
-                return RetryDecision.NoRetry();
-
-            if (observation.Outcome != RequestOutcome.Timeout &&
-                observation.Outcome != RequestOutcome.Unavailable &&
-                observation.Outcome != RequestOutcome.Rejected)
-            {
-                return RetryDecision.NoRetry();
-            }
-
-            // Задержка по последовательности Лукаса
-            double lucasNumber = GetLucas(observation.Attempt);
-
-            // Случайный коэффициент Jitter
-            double jitter =
-                JitterMin +
-                random.NextDouble() * (JitterMax - JitterMin);
-
-            double delayMs = Math.Min(
-                MaxDelayMs,
-                BaseDelayMs * lucasNumber * jitter
-            );
-
-            return RetryDecision.RetryAfter(
-                TimeSpan.FromMilliseconds(delayMs)
-            );
+            currentTimeoutMs = (1.0 - Beta) * currentTimeoutMs
+                + Beta * targetTimeout;
         }
 
-        // Числа Лукаса:
-        // L0 = 2, L1 = 1, Ln = Ln-1 + Ln-2
-        private static double GetLucas(int n)
+        private static long GetLucas(int index)
         {
-            if (n <= 0)
-                return 2.0;
+            if (index <= 0) return 2;
+            if (index == 1) return 1;
 
-            if (n == 1)
-                return 1.0;
-
-            double previous = 2.0;
-            double current = 1.0;
-
-            for (int i = 2; i <= n; i++)
+            long previous = 2;
+            long current = 1;
+            for (int i = 2; i <= index; i++)
             {
-                double next = previous + current;
+                if (previous > long.MaxValue - current)
+                    return long.MaxValue;
+
+                long next = previous + current;
                 previous = current;
                 current = next;
             }
@@ -492,5 +557,4 @@ public sealed class AdaptiveProfitPolicy : ISystemPolicy
             return current;
         }
     }
-
 }
